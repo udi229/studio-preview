@@ -3608,40 +3608,106 @@ function updateMigrateBtn() {
 
   // ===== טעינת OpenCV.js =====
   function acLoadOpenCV() {
-    return new Promise((resolve, reject) => {
-      if (acCvReady) return resolve();
+    // טעינת OpenCV.js עם כמה מקורות גיבוי, timeout ארוך ותמיכה בשני מצבי האתחול
+    const SOURCES = [
+      'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js',
+      'https://unpkg.com/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js',
+      'https://docs.opencv.org/4.10.0/opencv.js'
+    ];
+    const TIMEOUT_MS = 90000; // 90 שניות - הקובץ כבד (~8MB), במובייל זה לוקח זמן
+
+    // בדיקה אם cv מוכן לשימוש (יש בו פונקציות אמיתיות)
+    function cvUsable() {
+      return typeof window.cv !== 'undefined' && window.cv && typeof window.cv.Mat === 'function';
+    }
+
+    // מחכה ש-cv יהיה מוכן - תומך גם ב-Promise (גרסאות חדשות) וגם ב-onRuntimeInitialized
+    function waitForRuntime() {
+      return new Promise((resolve, reject) => {
+        const started = Date.now();
+        const finish = (mod) => {
+          if (mod && typeof mod.Mat === 'function') window.cv = mod;
+          if (cvUsable()) resolve(); else reject(new Error('OpenCV נטען אך לא אותחל'));
+        };
+        if (cvUsable()) return resolve();
+        const c = window.cv;
+        if (c && typeof c.then === 'function') {
+          // גרסה חדשה: cv הוא Promise של המודול
+          c.then(finish).catch(reject);
+          return;
+        }
+        if (c) c.onRuntimeInitialized = () => finish(null);
+        // רשת ביטחון - בדיקה תקופתית
+        const iv = setInterval(() => {
+          if (cvUsable()) { clearInterval(iv); resolve(); }
+          else if (Date.now() - started > TIMEOUT_MS) {
+            clearInterval(iv);
+            reject(new Error('תם הזמן לאתחול OpenCV'));
+          }
+        }, 200);
+      });
+    }
+
+    function loadFrom(url, idx) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = url;
+        script.async = true;
+        let done = false;
+        const timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          script.remove();
+          reject(new Error('timeout'));
+        }, TIMEOUT_MS);
+        script.onload = () => {
+          if (done) return;
+          acSetProgress(70);
+          acSetStatus('⏳ OpenCV ירד, מאתחל...', 'busy');
+          waitForRuntime().then(() => {
+            done = true; clearTimeout(timer); resolve();
+          }).catch(err => {
+            done = true; clearTimeout(timer); reject(err);
+          });
+        };
+        script.onerror = () => {
+          if (done) return;
+          done = true; clearTimeout(timer);
+          script.remove();
+          reject(new Error('network'));
+        };
+        acSetStatus(`⏳ טוען את OpenCV.js (מקור ${idx + 1}/${SOURCES.length})... פעם ראשונה, ~8MB - זה יכול לקחת עד דקה`, 'busy');
+        acSetProgress(15 + idx * 15);
+        document.head.appendChild(script);
+      });
+    }
+
+    return new Promise(async (resolve, reject) => {
+      if (acCvReady || cvUsable()) { acCvReady = true; return resolve(); }
       if (acCvLoading) {
         const check = setInterval(() => {
           if (acCvReady) { clearInterval(check); resolve(); }
-        }, 100);
+          else if (!acCvLoading) { clearInterval(check); reject(new Error('טעינת OpenCV נכשלה')); }
+        }, 200);
         return;
       }
       acCvLoading = true;
-      acSetStatus('⏳ טוען את OpenCV.js... (פעם ראשונה, ~8MB)', 'busy');
-      acSetProgress(20);
-
-      const script = document.createElement('script');
-      script.src = 'https://docs.opencv.org/4.10.0/opencv.js';
-      script.async = true;
-      script.onload = () => {
-        acSetProgress(60);
-        if (typeof cv === 'undefined') {
-          acCvLoading = false;
-          reject(new Error('OpenCV לא נטען כראוי'));
-          return;
-        }
-        cv.onRuntimeInitialized = () => {
+      for (let i = 0; i < SOURCES.length; i++) {
+        try {
+          // מנקה שאריות מניסיון קודם
+          if (!cvUsable()) { try { delete window.cv; } catch (e) { window.cv = undefined; } }
+          await loadFrom(SOURCES[i], i);
           acCvReady = true;
+          acCvLoading = false;
           acSetProgress(100);
           acSetStatus('✅ OpenCV מוכן. מתחיל זיהוי...', 'busy');
-          resolve();
-        };
-      };
-      script.onerror = () => {
-        acCvLoading = false;
-        reject(new Error('שגיאה בטעינת OpenCV.js'));
-      };
-      document.head.appendChild(script);
+          return resolve();
+        } catch (err) {
+          console.warn('[OpenCV] מקור נכשל:', SOURCES[i], err && err.message);
+        }
+      }
+      acCvLoading = false;
+      reject(new Error('לא הצלחתי לטעון את OpenCV.js מאף מקור. בדוק חיבור לאינטרנט (רצוי Wi-Fi) ונסה שוב.'));
     });
   }
 
