@@ -3543,6 +3543,22 @@ function updateMigrateBtn() {
     });
   }
 
+  // ממלא אוטומטית את "תמונת אולפן" מתמונת הרקע של האולפן הנוכחי,
+  // כך שצריך להעלות רק את התמונה שמוצגת על המסך. אפשר להחליף בלחיצה.
+  function acPrefillStudioFromCurrent() {
+    if (!bgImage || !bgImage.complete || !bgImage.naturalWidth) return;
+    const uploader = document.getElementById('acStudioUploader');
+    const preview = document.getElementById('acStudioPreview');
+    const filename = document.getElementById('acStudioFilename');
+    acStudioImg = bgImage;
+    uploader.classList.add('has-image');
+    preview.src = bgImage.src;
+    preview.style.display = 'block';
+    filename.textContent = '✓ רקע האולפן הנוכחי (' + bgImage.naturalWidth + '×' + bgImage.naturalHeight + ') - לחץ להחלפה';
+    acUpdateDetectBtn();
+    acSetStatus('<b>📋 הוראות:</b> תמונת האולפן נלקחה אוטומטית מהאולפן הנוכחי. העלה רק את <b>התמונה שמוצגת על המסך</b> ולחץ "זהה אוטומטית".');
+  }
+
   function acUpdateDetectBtn() {
     acDetectBtn.disabled = !(acStudioImg && acScreenImg);
   }
@@ -3976,6 +3992,7 @@ function updateMigrateBtn() {
       if (tg) tg.click();
     }
     acResetState();
+    acPrefillStudioFromCurrent();
     acRenderScreenButtons();
     acModal.classList.add('show');
   });
