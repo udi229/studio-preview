@@ -280,6 +280,14 @@
   .corner-dot.s0 { background: #ff3355; }
   .corner-dot.s1 { background: #33aaff; }
   .corner-dot.s2 { background: #ffaa33; }
+  .occ-dot {
+    position: absolute; width: 10px; height: 10px;
+    background: #fff; border: 2px solid #ff3355; border-radius: 2px;
+    transform: translate(-50%,-50%);
+    pointer-events: auto; cursor: move;
+    box-shadow: 0 0 6px rgba(0,0,0,.9);
+    z-index: 9;
+  }
   .corner-dot::after {
     content: attr(data-label);
     position: absolute;
@@ -908,6 +916,11 @@
       <button class="btn" id="meshMinusBtn" type="button" style="padding:4px 10px; font-size:14px; min-width:32px;" title="הסר זוג נקודות אמצע">➖</button>
       <span id="meshCountDisplay" style="color:#fff; font-size:13px; font-weight:bold; min-width:36px; text-align:center;">4</span>
       <button class="btn" id="meshPlusBtn" type="button" style="padding:4px 10px; font-size:14px; min-width:32px;" title="הוסף זוג נקודות אמצע (עד 30 לכל קצה)">➕</button>
+    </div>
+    <div style="display:flex; align-items:center; gap:6px; margin-right:14px; padding-right:14px; border-right:1px solid rgba(255,208,128,.3);">
+      <span style="color:#ffd080; font-size:12px; font-weight:bold;" title="אזורים בתמונת הרקע שעומדים לפני המסך (שולחן וכו'). מזוהים אוטומטית בכיול האוטומטי. גרירת נקודה = תיקון, דאבל-קליק על נקודה = מחיקתה">✂️ חזית:</span>
+      <span id="occCountDisplay" style="color:#fff; font-size:12px;">—</span>
+      <button class="btn alt" id="occClearBtn" type="button" style="padding:4px 10px; font-size:11px;" title="מחק את מסכת החזית של המסך הנבחר">נקה</button>
     </div>
     <div id="curvePanel" style="display:none; width:100%; margin-top:8px; padding-top:8px; border-top:1px solid rgba(255,208,128,.3); display:flex; flex-wrap:wrap; gap:14px; align-items:center;">
       <span style="color:#ffd080; font-size:12px; font-weight:bold;">📐 קימור:</span>
@@ -2147,6 +2160,9 @@ function render() {
     }
   });
 
+  // מסכות חזית: מציירים מחדש את הרקע מעל אזורים שעומדים לפני המסך (שולחן וכו')
+  drawOccluders(tpl);
+
   // לולאת אנימציה - רצה רק כל עוד יש מסך עם כיתוב ניאון נושם
   if (needsAnimation) {
     animationFrameId = requestAnimationFrame(render);
@@ -2154,6 +2170,28 @@ function render() {
     cancelAnimationFrame(animationFrameId);
     animationFrameId = null;
   }
+}
+
+// ===== מסכת חזית (occluders) =====
+// screen.occluders = מערך פוליגונים, כל אחד מערך נקודות יחסיות {x,y} (0-1).
+// מציירים את תמונת הרקע המקורית רק בתוך הפוליגונים - כך השולחן "חוזר" מעל התמונה.
+function drawOccluders(tpl) {
+  if (!tpl || !tpl.screens || !bgImage.complete || !bgImage.naturalWidth) return;
+  const W = canvas.width, H = canvas.height;
+  tpl.screens.forEach(screen => {
+    const polys = Array.isArray(screen.occluders) ? screen.occluders.filter(p => p && p.length >= 3) : [];
+    if (!polys.length) return;
+    ctx.save();
+    ctx.beginPath();
+    polys.forEach(poly => {
+      ctx.moveTo(poly[0].x * W, poly[0].y * H);
+      for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i].x * W, poly[i].y * H);
+      ctx.closePath();
+    });
+    ctx.clip();
+    ctx.drawImage(bgImage, 0, 0, W, H);
+    ctx.restore();
+  });
 }
 
 function drawPlaceholder(corners, labelTxt) {
@@ -2568,7 +2606,75 @@ function renderCorners() {
       overlay.appendChild(dot);
       makeDraggable(dot, sIdx, cIdx);
     });
+
+    // מסכות חזית - פוליגון אדום מקווקו + נקודות עריכה
+    (screen.occluders || []).forEach((occ, pIdx) => {
+      if (!occ || occ.length < 3) return;
+      const op = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+      op.setAttribute('points', occ.map(c => `${offsetX + c.x * stageW},${offsetY + c.y * stageH}`).join(' '));
+      op.setAttribute('fill', 'rgba(255,51,85,0.15)');
+      op.setAttribute('stroke', '#ff3355');
+      op.setAttribute('stroke-width', '1.5');
+      op.setAttribute('stroke-dasharray', '3,3');
+      svg.appendChild(op);
+      occ.forEach((c, vIdx) => {
+        const d = document.createElement('div');
+        d.className = 'occ-dot';
+        d.style.left = (offsetX + c.x * stageW) + 'px';
+        d.style.top = (offsetY + c.y * stageH) + 'px';
+        d.title = 'גרור לתיקון · דאבל-קליק למחיקה';
+        overlay.appendChild(d);
+        makeOccDraggable(d, sIdx, pIdx, vIdx);
+      });
+    });
   });
+}
+
+function makeOccDraggable(dot, sIdx, pIdx, vIdx) {
+  let dragging = false;
+  const onDown = e => { dragging = true; e.preventDefault(); e.stopPropagation(); };
+  const onMove = e => {
+    if (!dragging) return;
+    const rect = document.getElementById('stage').getBoundingClientRect();
+    const px = (e.touches ? e.touches[0].clientX : e.clientX);
+    const py = (e.touches ? e.touches[0].clientY : e.clientY);
+    const pt = getCurrentTemplate().screens[sIdx].occluders[pIdx][vIdx];
+    pt.x = (px - rect.left) / rect.width;
+    pt.y = (py - rect.top) / rect.height;
+    renderCorners();
+    render();
+  };
+  const onUp = () => {
+    if (dragging) markUnsavedChanges();
+    dragging = false;
+  };
+  dot.addEventListener('mousedown', onDown);
+  document.addEventListener('mousemove', onMove);
+  document.addEventListener('mouseup', onUp);
+  dot.addEventListener('touchstart', onDown);
+  document.addEventListener('touchmove', onMove, {passive:false});
+  document.addEventListener('touchend', onUp);
+  dot.addEventListener('dblclick', e => {
+    e.preventDefault(); e.stopPropagation();
+    const screen = getCurrentTemplate().screens[sIdx];
+    const poly = screen.occluders[pIdx];
+    if (poly.length > 3) poly.splice(vIdx, 1);
+    else screen.occluders.splice(pIdx, 1); // פוליגון עם 3 נקודות - מוחקים אותו כולו
+    markUnsavedChanges();
+    renderCorners();
+    render();
+    updateOccCountDisplay();
+  });
+}
+
+function updateOccCountDisplay() {
+  const el = document.getElementById('occCountDisplay');
+  const sel = document.getElementById('meshScreenSelect');
+  const tpl = getCurrentTemplate();
+  if (!el || !sel || !tpl || !tpl.screens) return;
+  const screen = tpl.screens[Number(sel.value) || 0];
+  const n = screen && Array.isArray(screen.occluders) ? screen.occluders.length : 0;
+  el.textContent = n ? (n + ' אזורים') : 'אין';
 }
 
 function makeDraggable(dot, sIdx, cIdx) {
@@ -2663,6 +2769,18 @@ document.getElementById('previewLook').addEventListener('click', () => {
 
 window.addEventListener('resize', () => { if (calMode) renderCorners(); });
 
+document.getElementById('occClearBtn').addEventListener('click', () => {
+  const tpl = getCurrentTemplate();
+  const idx = Number(document.getElementById('meshScreenSelect').value) || 0;
+  const screen = tpl && tpl.screens && tpl.screens[idx];
+  if (!screen || !screen.occluders || !screen.occluders.length) return;
+  screen.occluders = [];
+  markUnsavedChanges();
+  renderCorners();
+  render();
+  updateOccCountDisplay();
+});
+
 // ===== ניהול מספר נקודות הכיול (4 עד 60 - דהיינו 2 עד 30 לכל קצה) =====
 function refreshMeshUI() {
   const tpl = getCurrentTemplate();
@@ -2689,6 +2807,7 @@ function updateMeshCountDisplay() {
   const screen = tpl.screens[idx];
   if (!screen) return;
   document.getElementById('meshCountDisplay').textContent = screen.corners.length;
+  updateOccCountDisplay();
 }
 // מוסיף זוג נקודות אמצע: אחת בכל קצה במיקום עם הפער הגדול ביותר
 function addMeshPair(sIdx) {
@@ -3032,6 +3151,9 @@ function loadSavedCalibrations() {
             if (savedScreen.corners && savedScreen.corners.length === 4) {
               TEMPLATES[key].screens[idx].corners = savedScreen.corners;
             }
+            if (Array.isArray(savedScreen.occluders)) {
+              TEMPLATES[key].screens[idx].occluders = savedScreen.occluders;
+            }
           });
         }
       }
@@ -3053,7 +3175,8 @@ function saveCurrentCalibration() {
       name: tpl.name,
       screens: tpl.screens.map(s => ({
         label: s.label,
-        corners: s.corners.map(c => ({x: c.x, y: c.y}))
+        corners: s.corners.map(c => ({x: c.x, y: c.y})),
+        occluders: (s.occluders || []).map(p => p.map(c => ({x: c.x, y: c.y})))
       })),
       savedAt: new Date().toISOString()
     };
@@ -3477,6 +3600,7 @@ function updateMigrateBtn() {
   let acStudioImg = null;
   let acScreenImg = null;
   let acDetectedCorners = null; // 4 פינות במונחים יחסיים (0-1) של תמונת האולפן
+  let acDetectedOccluders = null; // מסכות חזית שזוהו (פוליגונים יחסיים 0-1)
   let acSelectedScreenIdx = 0;
   let acCvReady = false;
   let acCvLoading = false;
@@ -3541,22 +3665,6 @@ function updateMigrateBtn() {
       });
       acScreenBtnsEl.appendChild(btn);
     });
-  }
-
-  // ממלא אוטומטית את "תמונת אולפן" מתמונת הרקע של האולפן הנוכחי,
-  // כך שצריך להעלות רק את התמונה שמוצגת על המסך. אפשר להחליף בלחיצה.
-  function acPrefillStudioFromCurrent() {
-    if (!bgImage || !bgImage.complete || !bgImage.naturalWidth) return;
-    const uploader = document.getElementById('acStudioUploader');
-    const preview = document.getElementById('acStudioPreview');
-    const filename = document.getElementById('acStudioFilename');
-    acStudioImg = bgImage;
-    uploader.classList.add('has-image');
-    preview.src = bgImage.src;
-    preview.style.display = 'block';
-    filename.textContent = '✓ רקע האולפן הנוכחי (' + bgImage.naturalWidth + '×' + bgImage.naturalHeight + ') - לחץ להחלפה';
-    acUpdateDetectBtn();
-    acSetStatus('<b>📋 הוראות:</b> תמונת האולפן נלקחה אוטומטית מהאולפן הנוכחי. העלה רק את <b>התמונה שמוצגת על המסך</b> ולחץ "זהה אוטומטית".');
   }
 
   function acUpdateDetectBtn() {
@@ -3624,106 +3732,40 @@ function updateMigrateBtn() {
 
   // ===== טעינת OpenCV.js =====
   function acLoadOpenCV() {
-    // טעינת OpenCV.js עם כמה מקורות גיבוי, timeout ארוך ותמיכה בשני מצבי האתחול
-    const SOURCES = [
-      'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js',
-      'https://unpkg.com/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js',
-      'https://docs.opencv.org/4.10.0/opencv.js'
-    ];
-    const TIMEOUT_MS = 90000; // 90 שניות - הקובץ כבד (~8MB), במובייל זה לוקח זמן
-
-    // בדיקה אם cv מוכן לשימוש (יש בו פונקציות אמיתיות)
-    function cvUsable() {
-      return typeof window.cv !== 'undefined' && window.cv && typeof window.cv.Mat === 'function';
-    }
-
-    // מחכה ש-cv יהיה מוכן - תומך גם ב-Promise (גרסאות חדשות) וגם ב-onRuntimeInitialized
-    function waitForRuntime() {
-      return new Promise((resolve, reject) => {
-        const started = Date.now();
-        const finish = (mod) => {
-          if (mod && typeof mod.Mat === 'function') window.cv = mod;
-          if (cvUsable()) resolve(); else reject(new Error('OpenCV נטען אך לא אותחל'));
-        };
-        if (cvUsable()) return resolve();
-        const c = window.cv;
-        if (c && typeof c.then === 'function') {
-          // גרסה חדשה: cv הוא Promise של המודול
-          c.then(finish).catch(reject);
-          return;
-        }
-        if (c) c.onRuntimeInitialized = () => finish(null);
-        // רשת ביטחון - בדיקה תקופתית
-        const iv = setInterval(() => {
-          if (cvUsable()) { clearInterval(iv); resolve(); }
-          else if (Date.now() - started > TIMEOUT_MS) {
-            clearInterval(iv);
-            reject(new Error('תם הזמן לאתחול OpenCV'));
-          }
-        }, 200);
-      });
-    }
-
-    function loadFrom(url, idx) {
-      return new Promise((resolve, reject) => {
-        const script = document.createElement('script');
-        script.src = url;
-        script.async = true;
-        let done = false;
-        const timer = setTimeout(() => {
-          if (done) return;
-          done = true;
-          script.remove();
-          reject(new Error('timeout'));
-        }, TIMEOUT_MS);
-        script.onload = () => {
-          if (done) return;
-          acSetProgress(70);
-          acSetStatus('⏳ OpenCV ירד, מאתחל...', 'busy');
-          waitForRuntime().then(() => {
-            done = true; clearTimeout(timer); resolve();
-          }).catch(err => {
-            done = true; clearTimeout(timer); reject(err);
-          });
-        };
-        script.onerror = () => {
-          if (done) return;
-          done = true; clearTimeout(timer);
-          script.remove();
-          reject(new Error('network'));
-        };
-        acSetStatus(`⏳ טוען את OpenCV.js (מקור ${idx + 1}/${SOURCES.length})... פעם ראשונה, ~8MB - זה יכול לקחת עד דקה`, 'busy');
-        acSetProgress(15 + idx * 15);
-        document.head.appendChild(script);
-      });
-    }
-
-    return new Promise(async (resolve, reject) => {
-      if (acCvReady || cvUsable()) { acCvReady = true; return resolve(); }
+    return new Promise((resolve, reject) => {
+      if (acCvReady) return resolve();
       if (acCvLoading) {
         const check = setInterval(() => {
           if (acCvReady) { clearInterval(check); resolve(); }
-          else if (!acCvLoading) { clearInterval(check); reject(new Error('טעינת OpenCV נכשלה')); }
-        }, 200);
+        }, 100);
         return;
       }
       acCvLoading = true;
-      for (let i = 0; i < SOURCES.length; i++) {
-        try {
-          // מנקה שאריות מניסיון קודם
-          if (!cvUsable()) { try { delete window.cv; } catch (e) { window.cv = undefined; } }
-          await loadFrom(SOURCES[i], i);
-          acCvReady = true;
+      acSetStatus('⏳ טוען את OpenCV.js... (פעם ראשונה, ~8MB)', 'busy');
+      acSetProgress(20);
+
+      const script = document.createElement('script');
+      script.src = 'https://docs.opencv.org/4.10.0/opencv.js';
+      script.async = true;
+      script.onload = () => {
+        acSetProgress(60);
+        if (typeof cv === 'undefined') {
           acCvLoading = false;
+          reject(new Error('OpenCV לא נטען כראוי'));
+          return;
+        }
+        cv.onRuntimeInitialized = () => {
+          acCvReady = true;
           acSetProgress(100);
           acSetStatus('✅ OpenCV מוכן. מתחיל זיהוי...', 'busy');
-          return resolve();
-        } catch (err) {
-          console.warn('[OpenCV] מקור נכשל:', SOURCES[i], err && err.message);
-        }
-      }
-      acCvLoading = false;
-      reject(new Error('לא הצלחתי לטעון את OpenCV.js מאף מקור. בדוק חיבור לאינטרנט (רצוי Wi-Fi) ונסה שוב.'));
+          resolve();
+        };
+      };
+      script.onerror = () => {
+        acCvLoading = false;
+        reject(new Error('שגיאה בטעינת OpenCV.js'));
+      };
+      document.head.appendChild(script);
     });
   }
 
@@ -3858,11 +3900,21 @@ function updateMigrateBtn() {
         });
       }
 
+      // זיהוי מסתירים (שולחן וכו') - השוואה בין המקור המעוות לתמונת האולפן
+      acSetStatus('✂️ מחפש אזורים שמסתירים את המסך (שולחן וכו\')...', 'busy');
+      await new Promise(r => setTimeout(r, 50));
+      let occlusion = { polys: [], coverage: 0 };
+      try {
+        occlusion = acDetectOcclusion(srcMat, dstMat, H);
+      } catch (occErr) {
+        console.warn('[כיול אוטומטי] זיהוי מסתירים נכשל:', occErr);
+      }
+
       srcMat2.delete(); dstMat2.delete(); mask.delete(); H.delete();
       corners.delete(); projected.delete();
 
       acSetProgress(100);
-      return { corners: projectedCorners, inliers, totalMatches: goodMatches.length };
+      return { corners: projectedCorners, inliers, totalMatches: goodMatches.length, occlusion };
 
     } finally {
       [srcMat, dstMat, srcGray, dstGray, des1, des2, matches].forEach(m => m && m.delete && m.delete());
@@ -3870,6 +3922,143 @@ function updateMigrateBtn() {
       if (kp2) kp2.delete();
       if (orb) orb.delete();
       if (matcher) matcher.delete();
+    }
+  }
+
+  // ===== זיהוי מסתירים =====
+  // מעוות את תמונת המקור למיקום המסך באולפן, משווה פיקסל-פיקסל לתמונת האולפן,
+  // ומסמן כ"מסתיר" כל אזור בתוך המסך שנראה שונה מהצפוי.
+  // מחזיר פוליגונים יחסיים (0-1) ביחס לתמונת האולפן.
+  function acDetectOcclusion(srcMat, dstMat, H) {
+    const toDel = [];
+    const keep = m => { toDel.push(m); return m; };
+    try {
+      const SW = dstMat.cols, SH = dstMat.rows;
+      const scale = Math.min(1, 640 / SW);
+      const w = Math.round(SW * scale), h = Math.round(SH * scale);
+
+      // הומוגרפיה מוקטנת: S*H
+      const S = keep(cv.matFromArray(3, 3, cv.CV_64F, [scale, 0, 0, 0, scale, 0, 0, 0, 1]));
+      const Hs = keep(new cv.Mat());
+      const empty = keep(new cv.Mat());
+      cv.gemm(S, H, 1, empty, 0, Hs);
+
+      // מקור מעוות (ערוץ alpha = 255 בתוך המסך, 0 מחוצה לו)
+      const warped = keep(new cv.Mat());
+      cv.warpPerspective(srcMat, warped, Hs, new cv.Size(w, h), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0, 0, 0, 0));
+      const studio = keep(new cv.Mat());
+      cv.resize(dstMat, studio, new cv.Size(w, h), 0, 0, cv.INTER_AREA);
+      cv.GaussianBlur(warped, warped, new cv.Size(5, 5), 0);
+      cv.GaussianBlur(studio, studio, new cv.Size(5, 5), 0);
+
+      const A = warped.data, B = studio.data, n = w * h;
+
+      // אזור המסך, מכווץ מעט כדי להתעלם מאי-דיוק בשוליים
+      const inside = keep(new cv.Mat(h, w, cv.CV_8UC1));
+      for (let i = 0; i < n; i++) inside.data[i] = A[i * 4 + 3] >= 250 ? 255 : 0;
+      const EDGE = 3;
+      const kEdge = keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(EDGE * 2 + 1, EDGE * 2 + 1)));
+      cv.erode(inside, inside, kEdge);
+      const In = inside.data;
+      let insideCount = 0;
+      for (let i = 0; i < n; i++) if (In[i]) insideCount++;
+      if (insideCount < 500) return { polys: [], coverage: 0 };
+
+      // התאמת צבע: לכל ערוץ B ≈ g*A + o (מצלמה ≠ קובץ מקור). שני סבבים - בשני רק על פיקסלים "נקיים".
+      const diff = new Float32Array(n);
+      let use = null;
+      const fitAndDiff = () => {
+        const g = [1, 1, 1], o = [0, 0, 0];
+        for (let c = 0; c < 3; c++) {
+          let sa = 0, sb = 0, saa = 0, sab = 0, cnt = 0;
+          for (let i = 0; i < n; i++) {
+            if (!In[i] || (use && !use[i])) continue;
+            const a = A[i * 4 + c], b = B[i * 4 + c];
+            sa += a; sb += b; saa += a * a; sab += a * b; cnt++;
+          }
+          if (cnt < 100) continue;
+          const va = saa / cnt - (sa / cnt) ** 2;
+          g[c] = va > 1 ? (sab / cnt - (sa / cnt) * (sb / cnt)) / va : 1;
+          g[c] = Math.max(0.2, Math.min(3, g[c]));
+          o[c] = sb / cnt - g[c] * sa / cnt;
+        }
+        for (let i = 0; i < n; i++) {
+          if (!In[i]) { diff[i] = 0; continue; }
+          let s2 = 0;
+          for (let c = 0; c < 3; c++) {
+            const e = B[i * 4 + c] - (g[c] * A[i * 4 + c] + o[c]);
+            s2 += e * e;
+          }
+          diff[i] = Math.sqrt(s2 / 3);
+        }
+      };
+      const otsu = () => {
+        const hist = new Float64Array(256);
+        for (let i = 0; i < n; i++) if (In[i]) hist[Math.min(255, diff[i] | 0)]++;
+        let sum = 0; for (let t = 0; t < 256; t++) sum += t * hist[t];
+        let sumB = 0, wB = 0, best = 0, thr = 0;
+        for (let t = 0; t < 256; t++) {
+          wB += hist[t]; if (!wB) continue;
+          const wF = insideCount - wB; if (!wF) break;
+          sumB += t * hist[t];
+          const mB = sumB / wB, mF = (sum - sumB) / wF;
+          const between = wB * wF * (mB - mF) ** 2;
+          if (between > best) { best = between; thr = t; }
+        }
+        return Math.max(thr, 32); // רצפה - שלא נסמן רעש כשאין מסתיר בכלל
+      };
+      fitAndDiff();
+      let T = otsu();
+      use = new Uint8Array(n);
+      for (let i = 0; i < n; i++) use[i] = diff[i] <= T ? 1 : 0;
+      fitAndDiff();
+      T = otsu();
+
+      // מסכה בינארית + ניקוי מורפולוגי
+      const occ = keep(new cv.Mat(h, w, cv.CV_8UC1));
+      for (let i = 0; i < n; i++) occ.data[i] = (In[i] && diff[i] > T) ? 255 : 0;
+      const k1 = Math.max(3, Math.round(w * 0.006));
+      const k2 = Math.max(5, Math.round(w * 0.025));
+      const kOpen = keep(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k1, k1)));
+      const kClose = keep(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k2, k2)));
+      cv.morphologyEx(occ, occ, cv.MORPH_OPEN, kOpen);
+      cv.morphologyEx(occ, occ, cv.MORPH_CLOSE, kClose);
+      // הרחבה חזרה לשולי המסך (ציור הרקע מחוץ למסך לא מזיק)
+      const kGrow = keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(EDGE * 2 + 3, EDGE * 2 + 3)));
+      cv.dilate(occ, occ, kGrow);
+
+      const contours = keep(new cv.MatVector());
+      const hier = keep(new cv.Mat());
+      cv.findContours(occ, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+      const polys = [];
+      let occArea = 0;
+      const minArea = insideCount * 0.015;
+      for (let i = 0; i < contours.size(); i++) {
+        const cnt = contours.get(i);
+        const area = cv.contourArea(cnt);
+        if (area < minArea) { cnt.delete(); continue; }
+        let eps = 1.5, approx = new cv.Mat();
+        cv.approxPolyDP(cnt, approx, eps, true);
+        while (approx.rows > 60) { // לא יותר מדי נקודות לעריכה ידנית
+          approx.delete(); approx = new cv.Mat();
+          eps *= 1.5;
+          cv.approxPolyDP(cnt, approx, eps, true);
+        }
+        if (approx.rows >= 3) {
+          const poly = [];
+          for (let j = 0; j < approx.rows; j++) {
+            poly.push({ x: approx.data32S[j * 2] / w, y: approx.data32S[j * 2 + 1] / h });
+          }
+          polys.push(poly);
+          occArea += area;
+        }
+        approx.delete();
+        cnt.delete();
+      }
+      return { polys, coverage: occArea / insideCount };
+    } finally {
+      toDel.forEach(m => { try { m.delete(); } catch (e) {} });
     }
   }
 
@@ -3917,6 +4106,22 @@ function updateMigrateBtn() {
       ctx.fillText(labels[i], corners[i].x, corners[i].y - r - 20);
     }
 
+    // מסכות חזית שזוהו - אדום
+    const occPolys = (info && info.occlusion && info.occlusion.polys) || [];
+    occPolys.forEach(poly => {
+      ctx.beginPath();
+      ctx.moveTo(poly[0].x * canvas.width, poly[0].y * canvas.height);
+      for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i].x * canvas.width, poly[i].y * canvas.height);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(255, 40, 70, 0.45)';
+      ctx.fill();
+      ctx.strokeStyle = '#ff3355';
+      ctx.lineWidth = Math.max(2, Math.min(acStudioImg.width, acStudioImg.height) / 400);
+      ctx.setLineDash([10, 6]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    });
+
     acResultEl.classList.add('show');
   }
 
@@ -3926,6 +4131,7 @@ function updateMigrateBtn() {
     acApplyBtn.style.display = 'none';
     acResultEl.classList.remove('show');
     acDetectedCorners = null;
+    acDetectedOccluders = null;
 
     try {
       await acLoadOpenCV();
@@ -3940,10 +4146,17 @@ function updateMigrateBtn() {
         y: c.y / sh
       }));
 
+      acDetectedOccluders = (result.occlusion && result.occlusion.polys) || [];
+      const occN = acDetectedOccluders.length;
+      const occTxt = occN
+        ? `✂️ זוהו <b>${occN}</b> אזורים שמסתירים את המסך (באדום, ~${Math.round(result.occlusion.coverage * 100)}% מהמסך). ` +
+          `אם סומן גם מגיש או משהו שלא אמור להסתיר - אפשר לתקן או לנקות אחר כך.<br>`
+        : `✂️ לא זוהה שום דבר שמסתיר את המסך.<br>`;
+
       const tpl = TEMPLATES[currentTemplateKey];
       const screenLabel = tpl.screens[acSelectedScreenIdx].label || ('מסך ' + (acSelectedScreenIdx + 1));
       acSetStatus(
-        `✅ <b>זיהוי הצליח!</b> ${result.inliers}/${result.totalMatches} התאמות תקפות.<br>` +
+        `✅ <b>זיהוי הצליח!</b> ${result.inliers}/${result.totalMatches} התאמות תקפות.<br>` + occTxt +
         `לחץ "החל על הכיול" כדי להציב את הפינות על <b>${screenLabel}</b>. אפשר גם להתאים ידנית אחר כך.`,
         'ok'
       );
@@ -3970,6 +4183,9 @@ function updateMigrateBtn() {
       x: c.x,
       y: c.y
     }));
+    tpl.screens[acSelectedScreenIdx].occluders = (acDetectedOccluders || []).map(p => p.map(c => ({ x: c.x, y: c.y })));
+    if (typeof markUnsavedChanges === 'function') markUnsavedChanges();
+    if (typeof updateOccCountDisplay === 'function') updateOccCountDisplay();
 
     // ציור מחדש + רענון פינות
     if (typeof render === 'function') render();
@@ -3992,7 +4208,6 @@ function updateMigrateBtn() {
       if (tg) tg.click();
     }
     acResetState();
-    acPrefillStudioFromCurrent();
     acRenderScreenButtons();
     acModal.classList.add('show');
   });
