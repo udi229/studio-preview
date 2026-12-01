@@ -4023,40 +4023,106 @@ function updateMigrateBtn() {
       const kClose = keep(cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k2, k2)));
       cv.morphologyEx(occ, occ, cv.MORPH_OPEN, kOpen);
       cv.morphologyEx(occ, occ, cv.MORPH_CLOSE, kClose);
-      // הרחבה חזרה לשולי המסך (ציור הרקע מחוץ למסך לא מזיק)
-      const kGrow = keep(cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(EDGE * 2 + 3, EDGE * 2 + 3)));
-      cv.dilate(occ, occ, kGrow);
-
-      const contours = keep(new cv.MatVector());
-      const hier = keep(new cv.Mat());
-      cv.findContours(occ, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
-
-      const polys = [];
-      let occArea = 0;
-      const minArea = insideCount * 0.015;
-      for (let i = 0; i < contours.size(); i++) {
-        const cnt = contours.get(i);
-        const area = cv.contourArea(cnt);
-        if (area < minArea) { cnt.delete(); continue; }
-        let eps = 1.5, approx = new cv.Mat();
-        cv.approxPolyDP(cnt, approx, eps, true);
-        while (approx.rows > 60) { // לא יותר מדי נקודות לעריכה ידנית
-          approx.delete(); approx = new cv.Mat();
-          eps *= 1.5;
-          cv.approxPolyDP(cnt, approx, eps, true);
+      // ---- קו חזית: לכל עמודה מוצאים מאיזה גובה ומטה המסך מוסתר ----
+      // (השולחן תמיד מכסה מלמטה). לכל עמודה בוחרים נקודת חיתוך שממזערת
+      // שגיאה: פיקסלים "נקיים" מתחת לקו + פיקסלים "מוסתרים" מעליו.
+      const O = occ.data;
+      const edgeY = new Float32Array(w).fill(-1);
+      const botY = new Float32Array(w).fill(-1);
+      let xMinIn = w, xMaxIn = -1, colsInside = 0, colsOcc = 0;
+      for (let x = 0; x < w; x++) {
+        let total = 0, occTotal = 0, yb = -1;
+        for (let y = 0; y < h; y++) {
+          const i = y * w + x;
+          if (!In[i]) continue;
+          total++; if (O[i]) occTotal++; yb = y;
         }
-        if (approx.rows >= 3) {
-          const poly = [];
-          for (let j = 0; j < approx.rows; j++) {
-            poly.push({ x: approx.data32S[j * 2] / w, y: approx.data32S[j * 2 + 1] / h });
-          }
-          polys.push(poly);
-          occArea += area;
+        if (!total) continue;
+        colsInside++; xMinIn = Math.min(xMinIn, x); xMaxIn = Math.max(xMaxIn, x);
+        botY[x] = yb;
+        if (occTotal < 3) continue;
+        let tot = 0, occB = 0, bestErr = occTotal, bestY = -1;
+        for (let y = h - 1; y >= 0; y--) {
+          const i = y * w + x;
+          if (!In[i]) continue;
+          tot++; if (O[i]) occB++;
+          const err = (tot - occB) + (occTotal - occB);
+          if (err < bestErr) { bestErr = err; bestY = y; }
         }
-        approx.delete();
-        cnt.delete();
+        if (bestY >= 0 && (yb - bestY) >= 3) { edgeY[x] = bestY; colsOcc++; }
       }
-      return { polys, coverage: occArea / insideCount };
+      if (!colsInside || colsOcc < colsInside * 0.1) return { polys: [], coverage: 0 };
+
+      // טווח העמודות המוסתרות + השלמת עמודות חסרות באינטרפולציה
+      let x0 = -1, x1 = -1;
+      for (let x = 0; x < w; x++) if (edgeY[x] >= 0) { if (x0 < 0) x0 = x; x1 = x; }
+      const filled = new Float32Array(w).fill(-1);
+      let prev = -1;
+      for (let x = x0; x <= x1; x++) {
+        if (edgeY[x] < 0) continue;
+        filled[x] = edgeY[x];
+        if (prev >= 0 && x - prev > 1) {
+          for (let k = prev + 1; k < x; k++) {
+            const t = (k - prev) / (x - prev);
+            filled[k] = edgeY[prev] * (1 - t) + edgeY[x] * t;
+          }
+        }
+        prev = x;
+      }
+      // החלקה: התאמה עמידה של עקומה (פרבולה) לקו השולחן.
+      // נקודות חריגות (חורים במסכה, השתקפויות) נזרקות בכל סבב.
+      const xs = [], ys = [];
+      for (let x = x0; x <= x1; x++) if (edgeY[x] >= 0) { xs.push(x); ys.push(edgeY[x]); }
+      const span = Math.max(1, x1 - x0);
+      let coef = null;
+      let useIdx = xs.map((_, i) => i);
+      for (let iter = 0; iter < 5 && useIdx.length >= 6; iter++) {
+        // least squares: y = c0 + c1*t + c2*t^2
+        const M = [[0,0,0],[0,0,0],[0,0,0]], v = [0,0,0];
+        useIdx.forEach(i => {
+          const t = (xs[i] - x0) / span, f = [1, t, t * t];
+          for (let r = 0; r < 3; r++) { v[r] += f[r] * ys[i]; for (let c = 0; c < 3; c++) M[r][c] += f[r] * f[c]; }
+        });
+        // פתרון 3x3 (Cramer)
+        const det3 = m => m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1]) - m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0]) + m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0]);
+        const D = det3(M);
+        if (Math.abs(D) < 1e-9) break;
+        coef = [0, 1, 2].map(k => det3(M.map((row, r) => row.map((val, c) => c === k ? v[r] : val))) / D);
+        const res = xs.map((x, i) => { const t = (x - x0) / span; return Math.abs(ys[i] - (coef[0] + coef[1] * t + coef[2] * t * t)); });
+        const sorted = useIdx.map(i => res[i]).sort((p, q) => p - q);
+        const mad = sorted[sorted.length >> 1];
+        const lim = Math.max(2, mad * 2.5);
+        useIdx = xs.map((_, i) => i).filter(i => res[i] <= lim);
+      }
+      const smooth = new Float32Array(w);
+      for (let x = x0; x <= x1; x++) {
+        if (coef) { const t = (x - x0) / span; smooth[x] = coef[0] + coef[1] * t + coef[2] * t * t; }
+        else smooth[x] = filled[x];
+      }
+
+      // דגימה ל-~12 נקודות בלבד - קו נקי שקל לתקן ידנית
+      const K = 12;
+      const pts = [];
+      for (let j = 0; j <= K; j++) {
+        const x = Math.round(x0 + (x1 - x0) * j / K);
+        pts.push({ x, y: smooth[x] });
+      }
+      // אם הקו מגיע לשולי המסך - ממשיכים אותו מעט החוצה כדי לכסות את הקצה
+      const margin = Math.round(w * 0.02);
+      const nearL = (x0 - xMinIn) <= w * 0.03;
+      const nearR = (xMaxIn - x1) <= w * 0.03;
+      if (nearL) pts[0].x = xMinIn - margin;
+      if (nearR) pts[pts.length - 1].x = xMaxIn + margin;
+
+      // הפוליגון: הקו מלמעלה, ומתחתיו הכל עד תחתית הפריים
+      // (ציור הרקע מחוץ למסך לא משנה כלום, אז אפשר לרדת עד הסוף)
+      const poly = pts.map(p => ({ x: p.x / w, y: p.y / h }));
+      poly.push({ x: pts[pts.length - 1].x / w, y: 1.02 });
+      poly.push({ x: pts[0].x / w, y: 1.02 });
+
+      let occArea = 0;
+      for (let x = x0; x <= x1; x++) if (botY[x] >= 0) occArea += Math.max(0, botY[x] - smooth[x]);
+      return { polys: [poly], coverage: occArea / insideCount };
     } finally {
       toDel.forEach(m => { try { m.delete(); } catch (e) {} });
     }
